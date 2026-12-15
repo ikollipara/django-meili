@@ -96,6 +96,9 @@ In addition, the `IndexMixin` defines three methods:
 2. `meili_serialize()` - How the model is serialized into a dictionary
 3. `meili_geo()` - What does the `_geo` column look like (optional)
 
+Saves and deletes reach Meilisearch after the database transaction commits.
+Note: in a Django `TestCase`, wrap saves in `self.captureOnCommitCallbacks(execute=True)` and not plain saves, because `TestCase` never commits its transaction.
+
 #### `MeiliMeta`
 The listed values here are default values. The displayed, searchable, filterable, and sortable should all be iterables containing field names, see the example above.
 
