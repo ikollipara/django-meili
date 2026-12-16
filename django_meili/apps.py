@@ -15,8 +15,8 @@ if TYPE_CHECKING:
     from django_meili.models import IndexMixin
 
 
-def _send_on_commit(send: Callable[[], TaskInfo], using: str) -> None:
-    """Call `send` after the transaction on `using` commits.
+def _send(send: Callable[[], TaskInfo], using: str) -> None:
+    """Call `send` after the transaction on `using` commits, or right away with ON_COMMIT off.
 
     With DEBUG on, wait for the Meilisearch task it returns and raise if it failed.
     """
@@ -33,7 +33,10 @@ def _send_on_commit(send: Callable[[], TaskInfo], using: str) -> None:
             if finished.status == "failed":
                 raise Exception(finished)
 
-    transaction.on_commit(run, using=using)
+    if settings.MEILISEARCH.get("ON_COMMIT", True):
+        transaction.on_commit(run, using=using)
+    else:
+        run()
 
 
 class DjangoMeiliConfig(AppConfig):
@@ -83,7 +86,7 @@ class DjangoMeiliConfig(AppConfig):
                     | {"id": pk, "pk": model._meta.pk.value_to_string(model)}
                     | ({"_geo": geo} if geo else {})
                 )
-                _send_on_commit(
+                _send(
                     lambda: _client.get_index(index_name).add_documents([document]),
                     kwargs["using"],
                 )
@@ -110,7 +113,7 @@ class DjangoMeiliConfig(AppConfig):
                 if settings.MEILISEARCH.get("OFFLINE", False):
                     return
                 index_name = model._meilisearch["index_name"]
-                _send_on_commit(
+                _send(
                     lambda: _client.get_index(index_name).delete_document(pk),
                     kwargs["using"],
                 )

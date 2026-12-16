@@ -406,6 +406,20 @@ class DjangoMeiliTransactionTestCase(TransactionTestCase):
             found = False
         self.assertEqual(found, indexed)
 
+    @override_settings(MEILISEARCH={"SYNC": True, "ON_COMMIT": False})
+    def test_on_commit_off_writes_inside_transaction(self):
+        """With ON_COMMIT off, saves and deletes reach the index immediately, also when rolled back."""
+        kept = PostNoGeo.objects.create(title="Kept", body="body")
+        with self.assertRaises(_Rollback), transaction.atomic():
+            ghost = PostNoGeo.objects.create(title="Ghost", body="body")
+            self.assert_indexed(ghost)
+            PostNoGeo.objects.get(pk=kept.pk).delete()
+            self.assert_indexed(kept, indexed=False)
+            raise _Rollback
+
+        self.assert_indexed(ghost)
+        self.assert_indexed(kept, indexed=False)
+
     def test_committed_save_is_indexed(self):
         """A committed save adds the document."""
         with transaction.atomic():
