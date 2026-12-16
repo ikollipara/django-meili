@@ -5,13 +5,38 @@ Ian Kollipara <ian.kollipara@gmail.com>
 This module contains the Django app configuration for the Django MeiliSearch app.
 """
 
-from typing import TYPE_CHECKING, Iterable, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
 
 from django.apps import AppConfig
+from django.db import transaction
 from meilisearch.models.task import TaskInfo
 
 if TYPE_CHECKING:
     from django_meili.models import IndexMixin
+
+
+def _send(send: Callable[[], TaskInfo], using: str) -> None:
+    """Call `send` after the transaction on `using` commits, or right away with ON_COMMIT off.
+
+    With DEBUG on, wait for the Meilisearch task it returns and raise if it failed.
+    """
+
+    from django.conf import settings
+
+    from ._client import client as _client
+
+    def run() -> None:
+        """Send to Meilisearch and, with DEBUG on, raise if the task failed."""
+        task = send()
+        if settings.DEBUG:
+            finished = _client.wait_for_task(task.task_uid)
+            if finished.status == "failed":
+                raise Exception(finished)
+
+    if settings.MEILISEARCH.get("ON_COMMIT", True):
+        transaction.on_commit(run, using=using)
+    else:
+        run()
 
 
 class DjangoMeiliConfig(AppConfig):
@@ -33,7 +58,8 @@ class DjangoMeiliConfig(AppConfig):
         def add_model(**kwargs):
             """Add a model to the MeiliSearch index.
 
-            This function is called when a model is saved and adds the model to the MeiliSearch index.
+            This function is called when a model is saved and adds the model to the MeiliSearch index
+            once the transaction commits.
             """
 
             model: IndexMixin = kwargs["instance"]
@@ -54,24 +80,22 @@ class DjangoMeiliConfig(AppConfig):
                 geo = model.meili_geo() if model._meilisearch["supports_geo"] else None
                 if settings.MEILISEARCH.get("OFFLINE", False):
                     return
-                task = _client.get_index(
-                    model._meilisearch["index_name"]
-                ).add_documents(
-                    [
-                        serialized
-                        | {"id": pk, "pk": model._meta.pk.value_to_string(model)}
-                        | ({"_geo": geo} if geo else {})
-                    ]
+                index_name = model._meilisearch["index_name"]
+                document = (
+                    serialized
+                    | {"id": pk, "pk": model._meta.pk.value_to_string(model)}
+                    | ({"_geo": geo} if geo else {})
                 )
-                if settings.DEBUG:
-                    finished = _client.wait_for_task(task.task_uid)
-                    if finished.status == "failed":
-                        raise Exception(finished)
+                _send(
+                    lambda: _client.get_index(index_name).add_documents([document]),
+                    kwargs["using"],
+                )
 
         def delete_model(**kwargs):
             """Delete a model from the MeiliSearch index.
 
-            This function is called when a model is deleted and removes the model from the MeiliSearch index.
+            This function is called when a model is deleted and removes the model from the MeiliSearch index
+            once the transaction commits.
             """
 
             model: IndexMixin = kwargs["instance"]
@@ -88,13 +112,11 @@ class DjangoMeiliConfig(AppConfig):
 
                 if settings.MEILISEARCH.get("OFFLINE", False):
                     return
-                task = _client.get_index(
-                    model._meilisearch["index_name"]
-                ).delete_document(pk)
-                if settings.DEBUG:
-                    finished = _client.wait_for_task(task.task_uid)
-                    if finished.status == "failed":
-                        raise Exception(finished)
+                index_name = model._meilisearch["index_name"]
+                _send(
+                    lambda: _client.get_index(index_name).delete_document(pk),
+                    kwargs["using"],
+                )
 
         # This loop connects the add_model and delete_model functions to the post_save and post_delete signals of all
         # Its also why the `django_meili` app needs to be loaded before all the user apps in the `INSTALLED_APPS` list.

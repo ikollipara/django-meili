@@ -1,11 +1,14 @@
 from io import StringIO
 from random import uniform
 from unittest import skip
+from unittest.mock import patch
 
 from django.core import management
-from django.db import models
-from django.test import TestCase, override_settings
+from django.db import models, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.test.utils import isolate_apps
+from meilisearch import Client
+from meilisearch.errors import MeilisearchApiError, MeilisearchCommunicationError
 from posts.models import IndexNamePost, NonStandardIdPost, Post, PostNoGeo, UuidIdPost
 
 from django_meili.models import IndexMixin, MeiliGeo
@@ -82,15 +85,16 @@ class DjangoMeiliTestCase(TestCase):
     @classmethod
     def setUpTestData(cls) -> None:
         cls.coordinates = generate_random_coordinates()
-        cls.post = Post.objects.create(
-            title="Hello World",
-            body="This is a test post",
-            lat=cls.coordinates[0],
-            lng=cls.coordinates[1],
-        )
-        cls.post_no_geo = PostNoGeo.objects.create(
-            title="Hello World", body="This is a test post"
-        )
+        with cls.captureOnCommitCallbacks(execute=True):
+            cls.post = Post.objects.create(
+                title="Hello World",
+                body="This is a test post",
+                lat=cls.coordinates[0],
+                lng=cls.coordinates[1],
+            )
+            cls.post_no_geo = PostNoGeo.objects.create(
+                title="Hello World", body="This is a test post"
+            )
 
         return super().setUpTestData()
 
@@ -162,12 +166,13 @@ class DjangoMeiliTestCase(TestCase):
     def test_django_meili_does_not_sync_when_offline(self):
         post_no_geo_original_count = PostNoGeo.meilisearch.count()
 
-        post2 = Post.objects.create(
-            title="Hello World",
-            body="This is a test post",
-            lat=self.coordinates[0],
-            lng=self.coordinates[1],
-        )
+        with self.captureOnCommitCallbacks(execute=True):
+            post2 = Post.objects.create(
+                title="Hello World",
+                body="This is a test post",
+                lat=self.coordinates[0],
+                lng=self.coordinates[1],
+            )
         post_updated_count = Post.meilisearch.count()
         with override_settings(MEILISEARCH={"OFFLINE": True}):
             PostNoGeo.objects.create(
@@ -186,10 +191,11 @@ class DjangoMeiliNonStandardIdTestCase(TestCase):
 
     @classmethod
     def setUpTestData(cls) -> None:
-        cls.post = cls.target_model.objects.create(
-            title="Hello World",
-            body="This is a test post",
-        )
+        with cls.captureOnCommitCallbacks(execute=True):
+            cls.post = cls.target_model.objects.create(
+                title="Hello World",
+                body="This is a test post",
+            )
 
         return super().setUpTestData()
 
@@ -246,10 +252,11 @@ class DjangoMeiliUuidTestCase(TestCase):
 
     @classmethod
     def setUpTestData(cls) -> None:
-        cls.post = cls.target_model.objects.create(
-            title="Hello World",
-            body="This is a test post",
-        )
+        with cls.captureOnCommitCallbacks(execute=True):
+            cls.post = cls.target_model.objects.create(
+                title="Hello World",
+                body="This is a test post",
+            )
 
         return super().setUpTestData()
 
@@ -318,7 +325,10 @@ class DjangoMeiliSyncindexCommandTestCase(TestCase):
     def test_syncindex_command(self):
         self.assertEqual(IndexNamePost._meilisearch["index_name"], "custom_index_name")
         # index is in sync
-        IndexNamePost.objects.create(title="Hello World1", body="This is a test post1")
+        with self.captureOnCommitCallbacks(execute=True):
+            IndexNamePost.objects.create(
+                title="Hello World1", body="This is a test post1"
+            )
         self.assertEqual(IndexNamePost.meilisearch.count(), 1)
 
         # index is out of sync
@@ -353,7 +363,10 @@ class DjangoMeiliClearindexCommandTestCase(TestCase):
 
     def test_clearindex_command(self):
         self.assertEqual(IndexNamePost._meilisearch["index_name"], "custom_index_name")
-        IndexNamePost.objects.create(title="Hello World", body="This is a test post")
+        with self.captureOnCommitCallbacks(execute=True):
+            IndexNamePost.objects.create(
+                title="Hello World", body="This is a test post"
+            )
         self.assertEqual(IndexNamePost.meilisearch.count(), 1)
 
         management.call_command(
@@ -364,3 +377,109 @@ class DjangoMeiliClearindexCommandTestCase(TestCase):
             self.out.getvalue(),
         )
         self.assertEqual(IndexNamePost.meilisearch.count(), 0)
+
+
+class _Rollback(Exception):
+    """Raised inside an atomic block to roll it back."""
+
+
+@override_settings(MEILISEARCH={"SYNC": True}, DEBUG=True)
+class DjangoMeiliTransactionTestCase(TransactionTestCase):
+    """Index writes follow the database transaction: only committed changes reach Meilisearch."""
+
+    def setUp(self):
+        """Start each test from an empty index."""
+        from django_meili._client import client
+
+        index = client.get_index(PostNoGeo._meilisearch["index_name"])
+        client.wait_for_task(index.delete_all_documents().task_uid)
+
+    def assert_indexed(self, post, indexed=True):
+        """Assert whether the document for `post` is in the index."""
+        from django_meili._client import client
+
+        index = client.get_index(PostNoGeo._meilisearch["index_name"])
+        try:
+            index.get_document(post.pk)
+            found = True
+        except MeilisearchApiError:
+            found = False
+        self.assertEqual(found, indexed)
+
+    @override_settings(MEILISEARCH={"SYNC": True, "ON_COMMIT": False})
+    def test_on_commit_off_writes_inside_transaction(self):
+        """With ON_COMMIT off, saves and deletes reach the index immediately, also when rolled back."""
+        kept = PostNoGeo.objects.create(title="Kept", body="body")
+        with self.assertRaises(_Rollback), transaction.atomic():
+            ghost = PostNoGeo.objects.create(title="Ghost", body="body")
+            self.assert_indexed(ghost)
+            PostNoGeo.objects.get(pk=kept.pk).delete()
+            self.assert_indexed(kept, indexed=False)
+            raise _Rollback
+
+        self.assert_indexed(ghost)
+        self.assert_indexed(kept, indexed=False)
+
+    def test_committed_save_is_indexed(self):
+        """A committed save adds the document."""
+        with transaction.atomic():
+            post = PostNoGeo.objects.create(title="Committed", body="body")
+        self.assert_indexed(post)
+
+    def test_rolled_back_save_is_not_indexed(self):
+        """A rolled-back save leaves no document behind."""
+        with self.assertRaises(_Rollback), transaction.atomic():
+            post = PostNoGeo.objects.create(title="Rolled back", body="body")
+            raise _Rollback
+
+        self.assertFalse(PostNoGeo.objects.filter(pk=post.pk).exists())
+        self.assert_indexed(post, indexed=False)
+
+    def test_rolled_back_delete_keeps_document(self):
+        """A rolled-back delete keeps the document."""
+        post = PostNoGeo.objects.create(title="Kept", body="body")
+        with self.assertRaises(_Rollback), transaction.atomic():
+            PostNoGeo.objects.get(pk=post.pk).delete()
+            raise _Rollback
+
+        self.assertTrue(PostNoGeo.objects.filter(pk=post.pk).exists())
+        self.assert_indexed(post)
+
+    def test_committed_delete_removes_document(self):
+        """A committed delete removes the document."""
+        post = PostNoGeo.objects.create(title="Deleted", body="body")
+        with transaction.atomic():
+            PostNoGeo.objects.get(pk=post.pk).delete()
+        self.assert_indexed(post, indexed=False)
+
+    def test_meilisearch_outage_does_not_roll_back_save(self):
+        """An unreachable Meilisearch raises after commit and keeps the saved row."""
+        from django_meili._client import client
+
+        unreachable = Client("http://127.0.0.1:1", timeout=1)
+        with (
+            patch.object(client, "client", unreachable),
+            self.assertRaises(MeilisearchCommunicationError),
+            transaction.atomic(),
+        ):
+            PostNoGeo.objects.create(title="Outage", body="body")
+
+        self.assertTrue(PostNoGeo.objects.filter(title="Outage").exists())
+
+    def test_failed_task_raises_after_commit_in_debug(self):
+        """With DEBUG on, a Meilisearch task that fails raises after the row is committed."""
+        from django_meili._client import client
+
+        index_name = NonStandardIdPost._meilisearch["index_name"]
+        client.wait_for_task(
+            client.client.create_index(index_name, {"primaryKey": "crazy_id"}).task_uid
+        )
+        self.addCleanup(client.client.delete_index, index_name)
+
+        with self.assertRaises(Exception) as raised, transaction.atomic():
+            NonStandardIdPost.objects.create(crazy_id="not valid!", title="t", body="b")
+
+        self.assertIn("status='failed'", str(raised.exception))
+        self.assertTrue(
+            NonStandardIdPost.objects.filter(crazy_id="not valid!").exists()
+        )

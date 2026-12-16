@@ -79,6 +79,7 @@ MEILISEARCH = {
     'DEBUG': DEBUG, # Whether to throw exceptions on failed creation of documents
     'SYNC': False, # Whether to execute operations to meilisearch in a synchronous manner (waiting for each rather than letting the task queue operate)
     'OFFLINE': False, # Whether to make any http requests for the application.
+    'ON_COMMIT': True, # Whether to write to meilisearch only after the database transaction commits (False writes immediately, inside the transaction)
     'DEFAULT_BATCH_SIZE': 1000, # For syncindex the default batch size for import queryset
 }
 ```
@@ -95,6 +96,9 @@ In addition, the `IndexMixin` defines three methods:
 1. `meili_filter()` - Should this row be synced in meilisearch
 2. `meili_serialize()` - How the model is serialized into a dictionary
 3. `meili_geo()` - What does the `_geo` column look like (optional)
+
+Saves and deletes reach Meilisearch after the database transaction commits (see `ON_COMMIT`).
+Note: in a Django `TestCase`, wrap saves in `self.captureOnCommitCallbacks(execute=True)` and not plain saves, because `TestCase` never commits its transaction.
 
 #### `MeiliMeta`
 The listed values here are default values. The displayed, searchable, filterable, and sortable should all be iterables containing field names, see the example above.

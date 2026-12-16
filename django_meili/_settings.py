@@ -29,6 +29,7 @@ class DjangoMeiliSettings(TypedDict):
     DEBUG: bool | None
     SYNC: bool | None
     OFFLINE: bool | None
+    ON_COMMIT: bool | None
     DEFAULT_BATCH_SIZE: int = 1000
 
 
